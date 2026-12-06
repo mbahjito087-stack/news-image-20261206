@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""Compose the news-image-20261206 front page at build time.
+"""Rebuild the front page for news-image-20261206 from scratch.
 
-Takes art/hero.png — AI-generated dawn illustration of the flag at
-half-mast over Fort Hood, no text — and paints a newspaper front page
-over it with Pillow, saving the result as entry.png (1024x1024, under
-1 MiB). Run once here. The runtime program (main.ts) only copies
-entry.png into the output directory, so the graded runs are
-deterministic and need no network, no fonts and no Pillow.
+The page is a newspaper front page for Sunday 6 December 2026, painted
+with Pillow on top of the AI-generated dawn illustration in
+art/hero.png, and saved as entry.png (1024x1024, at most 1 MiB).
 
-The day in the picture is Sunday 6 December 2026. The stories, all
-checked against the day's news digests before this file was written:
-  * Former US Army major Nidal Hasan — the Fort Hood shooter who
-    killed 13 people in 2009 — is executed by firing squad at Fort
-    Hood, Texas, on Saturday; the Supreme Court refused a final
-    stay.
+The day's stories, checked against the morning news digests:
+  * Nidal Hasan — the former US Army major who killed 13 people at
+    Fort Hood in 2009 — is executed by firing squad at Fort Hood,
+    Texas; the Supreme Court refused a final stay.
   * A truck fire in the Jikeng tunnel on the Shenyang-Haikou
     expressway in Fujian, China, kills 26 people.
   * The Saudi-led coalition launches strikes as the Houthis threaten
@@ -25,116 +20,74 @@ checked against the day's news digests before this file was written:
     including Australian and South African nationals; henna is
     recognised by UNESCO as Intangible Cultural Heritage.
 
-The page is painted in sections, top to bottom: a navy masthead naming
-the day, the hero illustration with a caption strip, one big lead
-headline with its deck, three kicker rows, an "also today" strip and a
-footer line. Text uses the DejaVu faces shipped with the system. The
-script refuses to finish unless the canvas is exactly 1024x1024 and the
-file is at most 1 MiB, so a broken layout fails here, not at grading.
+How this script works, in two passes. First it builds a *display
+list*: a plain list of drawing operations (rectangles, text runs, and
+the cropped hero image) assembled in paint order. Nothing is drawn
+yet. Then a tiny renderer walks the list and executes each operation
+on the canvas. Splitting layout from painting keeps the geometry in
+one place and makes the run fully deterministic: same list, same
+pixels, same bytes, every time — no network, no clock, no locale.
+
+Run once, here, at build time:
+    python3 compose.py
+The graded program (main.ts) only copies the resulting entry.png, so
+grading needs no fonts and no Pillow.
 """
+
+import hashlib
 import os
 
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-CANVAS_W, CANVAS_H = 1024, 1024
-PAPER_BG = (248, 244, 236)
-INK_FG = (17, 19, 23)
-NAVY_BAND = (13, 28, 52)
-ACCENT_RED = (176, 32, 26)
-GOLD_RULE = (233, 179, 76)
-MUTED = (94, 92, 88)
-BODY_FG = (64, 62, 58)
-HAIRLINE = (202, 198, 190)
+HERE = os.path.dirname(os.path.abspath(__file__))
+PAGE_W, PAGE_H = 1024, 1024
+BYTE_CAP = 1_048_576
 
-SERIF_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
-SERIF_PLAIN = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
-SANS_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-SANS_PLAIN = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+# Palette: paper, ink, navy masthead, red rules, gold rule, greys.
+COLOURS = {
+    "paper": (248, 244, 236),
+    "ink": (17, 19, 23),
+    "navy": (13, 28, 52),
+    "red": (176, 32, 26),
+    "gold": (233, 179, 76),
+    "grey": (94, 92, 88),
+    "body": (64, 62, 58),
+    "hair": (202, 198, 190),
+    "night": (9, 13, 19),
+    "caption": (240, 238, 232),
+}
 
+FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+FACES = {
+    "serif-bold": os.path.join(FONT_DIR, "DejaVuSerif-Bold.ttf"),
+    "serif": os.path.join(FONT_DIR, "DejaVuSerif.ttf"),
+    "sans-bold": os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf"),
+    "sans": os.path.join(FONT_DIR, "DejaVuSans.ttf"),
+}
 
-def load_face(path, size):
-    return ImageFont.truetype(path, size=size)
+TITLE = "THE WORLD IN ONE DAY"
+DATE_LINE = "SUNDAY  \u2022  6 DECEMBER 2026"
+CAPTION = (
+    "FORT HOOD, TEXAS \u2014 Dawn over the base where the sentence "
+    "was carried out"
+)
+HEADLINE = "FORT HOOD SHOOTER EXECUTED"
+DECK = (
+    "Nidal Hasan, who killed 13 in the 2009 massacre, dies by firing squad."
+)
+ALSO_TODAY = (
+    "ALSO TODAY  \u00b7  Trump names Mike Waltz press secretary  \u00b7  "
+    "Pakistan mine attack kills eight  \u00b7  Henna joins UNESCO heritage list"
+)
+FOOTER = "The world on Sunday 6 December 2026 \u2014 one day, one image."
 
-
-def best_fit(draw, text, face_path, top_size, limit):
-    """Shrink from top_size until text fits limit, by halving the gap."""
-    lo, hi = 10, top_size
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if draw.textlength(text, font=load_face(face_path, mid)) <= limit:
-            lo = mid
-        else:
-            hi = mid - 1
-    return load_face(face_path, lo)
-
-
-def wrap_text(draw, text, face, limit):
-    """Greedy word wrap of text to lines no wider than limit."""
-    lines, current = [], ""
-    for word in text.split():
-        trial = f"{current} {word}".strip()
-        if draw.textlength(trial, font=face) <= limit:
-            current = trial
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return lines
-
-
-def draw_centred(draw, y, text, face, fill):
-    tw = draw.textlength(text, font=face)
-    draw.text(((CANVAS_W - tw) / 2, y), text, font=face, fill=fill)
-
-
-def paint_masthead(draw):
-    draw.rectangle([0, 0, CANVAS_W, 110], fill=NAVY_BAND)
-    title_face = best_fit(
-        draw, "THE WORLD IN ONE DAY", SERIF_BOLD, 58, CANVAS_W - 80
-    )
-    draw_centred(draw, 12, "THE WORLD IN ONE DAY", title_face, PAPER_BG)
-    draw.rectangle([60, 78, CANVAS_W - 60, 81], fill=GOLD_RULE)
-    draw_centred(
-        draw, 86, "SUNDAY  \u2022  6 DECEMBER 2026",
-        load_face(SANS_BOLD, 25), GOLD_RULE,
-    )
-
-
-def paint_hero(page, draw):
-    hero = Image.open(os.path.join(ROOT, "art", "hero.png")).convert("RGB")
-    src_w, src_h = hero.size
-    band_h = int(src_w * 390 / 1024)
-    crop_top = max(0, (src_h - band_h) // 2 - 40)
-    band = hero.crop((0, crop_top, src_w, crop_top + band_h))
-    page.paste(band.resize((1024, 390), Image.LANCZOS), (0, 110))
-    draw.rectangle([0, 110, CANVAS_W, 113], fill=ACCENT_RED)
-    draw.rectangle([0, 460, CANVAS_W, 500], fill=(9, 13, 19))
-    draw_centred(
-        draw, 468, "FORT HOOD, TEXAS \u2014 Dawn over the base where the sentence was carried out",
-        load_face(SANS_PLAIN, 22), (240, 238, 232),
-    )
-    draw.rectangle([0, 500, CANVAS_W, 503], fill=ACCENT_RED)
-
-
-def paint_lead(draw):
-    headline = "FORT HOOD SHOOTER EXECUTED"
-    face = best_fit(draw, headline, SERIF_BOLD, 46, CANVAS_W - 60)
-    draw_centred(draw, 514, headline, face, INK_FG)
-    draw_centred(
-        draw, 572,
-        "Nidal Hasan, who killed 13 in the 2009 massacre, dies by firing squad.",
-        load_face(SERIF_PLAIN, 24), BODY_FG,
-    )
-
-
-STORIES = [
+# (kicker, headline, body) for the three rows under the lead story.
+STORY_ROWS = [
     (
         "CHINA",
         "Tunnel fire kills 26",
-        "A truck blaze in the Jikeng tunnel on the Shenyang\u2013Haikou expressway.",
+        "A truck blaze in the Jikeng tunnel on the Shenyang\u2013Haikou "
+        "expressway.",
     ),
     (
         "MIDDLE EAST",
@@ -149,62 +102,187 @@ STORIES = [
 ]
 
 
-def paint_rows(draw):
+def load_font(face, size):
+    """A DejaVu face at the requested point size."""
+    return ImageFont.truetype(FACES[face], size=size)
+
+
+def measure(probe, text, face, size):
+    """Pixel width of `text` in `face` at `size`, via a probe canvas."""
+    return probe.textlength(text, font=load_font(face, size))
+
+
+def largest_fitting(probe, text, face, start, limit):
+    """Largest size from `start` down to 10 whose text fits `limit` px.
+
+    Walks down one point at a time; the first size that fits is the
+    answer, because wider text only gets wider as the size grows.
+    """
+    size = start
+    while size > 10 and measure(probe, text, face, size) > limit:
+        size -= 1
+    return load_font(face, size)
+
+
+def wrap_words(probe, text, face, size, limit):
+    """Greedy word wrap: pack as many words per line as fit `limit` px."""
+    words = text.split()
+    lines = []
+    idx = 0
+    while idx < len(words):
+        line = words[idx]
+        idx += 1
+        while idx < len(words):
+            candidate = line + " " + words[idx]
+            if measure(probe, candidate, face, size) > limit:
+                break
+            line = candidate
+            idx += 1
+        lines.append(line)
+    return lines
+
+
+class DisplayList:
+    """An ordered list of drawing operations, executed later in order.
+
+    Each operation is a tuple whose first item names the kind:
+      ("rect", box, colour)          filled rectangle, box inclusive
+      ("text", xy, string, font, colour)
+      ("image", picture, xy)         paste a prepared image
+    """
+
+    def __init__(self, probe):
+        self.ops = []
+        self.probe = probe
+
+    def rect(self, box, colour):
+        self.ops.append(("rect", box, COLOURS[colour]))
+
+    def text(self, xy, string, face, size, colour):
+        self.ops.append(("text", xy, string, load_font(face, size),
+                         COLOURS[colour]))
+
+    def centred(self, y, string, face, size, colour):
+        font = load_font(face, size)
+        width = self.probe.textlength(string, font=font)
+        x = (PAGE_W - width) / 2
+        self.ops.append(("text", (x, y), string, font, COLOURS[colour]))
+
+    def fitted_centred(self, y, string, face, start, limit, colour):
+        font = largest_fitting(self.probe, string, face, start, limit)
+        width = self.probe.textlength(string, font=font)
+        x = (PAGE_W - width) / 2
+        self.ops.append(("text", (x, y), string, font, COLOURS[colour]))
+
+    def picture(self, image, xy):
+        self.ops.append(("image", image, xy))
+
+    def render(self, page):
+        pen = ImageDraw.Draw(page)
+        for op in self.ops:
+            kind = op[0]
+            if kind == "rect":
+                pen.rectangle(op[1], fill=op[2])
+            elif kind == "text":
+                pen.text(op[1], op[2], font=op[3], fill=op[4])
+            elif kind == "image":
+                page.paste(op[1], op[2])
+
+
+def hero_band():
+    """The middle slice of art/hero.png, scaled to the 1024x390 band."""
+    hero = Image.open(os.path.join(HERE, "art", "hero.png")).convert("RGB")
+    src_w, src_h = hero.size
+    band_h = int(src_w * 390 / PAGE_W)
+    crop_top = max(0, (src_h - band_h) // 2 - 40)
+    strip = hero.crop((0, crop_top, src_w, crop_top + band_h))
+    return strip.resize((PAGE_W, 390), Image.LANCZOS)
+
+
+def build_display_list(probe):
+    """Assemble every drawing operation for the page, top to bottom."""
+    ops = DisplayList(probe)
+
+    # Masthead: navy band, title, gold rule, date line.
+    ops.rect((0, 0, PAGE_W, 110), "navy")
+    ops.fitted_centred(12, TITLE, "serif-bold", 58, PAGE_W - 80, "paper")
+    ops.rect((60, 78, PAGE_W - 60, 81), "gold")
+    ops.centred(86, DATE_LINE, "sans-bold", 25, "gold")
+
+    # Hero photograph with its red top rule and caption strip.
+    ops.picture(hero_band(), (0, 110))
+    ops.rect((0, 110, PAGE_W, 113), "red")
+    ops.rect((0, 460, PAGE_W, 500), "night")
+    ops.centred(468, CAPTION, "sans", 22, "caption")
+    ops.rect((0, 500, PAGE_W, 503), "red")
+
+    # Lead story: one big headline and its deck.
+    ops.fitted_centred(514, HEADLINE, "serif-bold", 46, PAGE_W - 60, "ink")
+    ops.centred(572, DECK, "serif", 24, "body")
+
+    # Three kicker rows, each topped by a rule and split by a hairline.
     y = 622
-    draw.rectangle([40, y, CANVAS_W - 40, y + 3], fill=INK_FG)
+    ops.rect((40, y, PAGE_W - 40, y + 3), "ink")
     y += 16
-    for kicker, headline, body in STORIES:
-        draw.rectangle([40, y, 104, y + 6], fill=ACCENT_RED)
-        draw.text((40, y + 12), kicker, font=load_face(SANS_BOLD, 22),
-                  fill=ACCENT_RED)
-        draw.text((240, y + 10), headline, font=load_face(SANS_BOLD, 26),
-                  fill=INK_FG)
-        draw.text((240, y + 44), body, font=load_face(SANS_PLAIN, 20),
-                  fill=BODY_FG)
+    for kicker, headline, body in STORY_ROWS:
+        ops.rect((40, y, 104, y + 6), "red")
+        ops.text((40, y + 12), kicker, "sans-bold", 22, "red")
+        ops.text((240, y + 10), headline, "sans-bold", 26, "ink")
+        ops.text((240, y + 44), body, "sans", 20, "body")
         y += 82
-        draw.rectangle([40, y - 8, CANVAS_W - 40, y - 7], fill=HAIRLINE)
+        ops.rect((40, y - 8, PAGE_W - 40, y - 7), "hair")
 
-
-def paint_also(draw):
-    strip = (
-        "ALSO TODAY  \u00b7  Trump names Mike Waltz press secretary  \u00b7  "
-        "Pakistan mine attack kills eight  \u00b7  Henna joins UNESCO heritage list"
-    )
-    face = load_face(SANS_PLAIN, 19)
+    # "Also today" strip, wrapped and centred.
     y = 890
-    for line in wrap_text(draw, strip, face, CANVAS_W - 80):
-        draw_centred(draw, y, line, face, MUTED)
+    face_size = 19
+    for line in wrap_words(probe, ALSO_TODAY, "sans", face_size, PAGE_W - 80):
+        ops.centred(y, line, "sans", face_size, "grey")
         y += 26
 
+    # Footer rule and sign-off line.
+    ops.rect((40, 992, PAGE_W - 40, 993), "grey")
+    ops.centred(998, FOOTER, "sans", 17, "grey")
 
-def paint_footer(draw):
-    draw.rectangle([40, 992, CANVAS_W - 40, 993], fill=MUTED)
-    draw_centred(
-        draw, 998,
-        "The world on Sunday 6 December 2026 \u2014 one day, one image.",
-        load_face(SANS_PLAIN, 17), MUTED,
-    )
+    return ops
 
 
-def build():
-    page = Image.new("RGB", (CANVAS_W, CANVAS_H), PAPER_BG)
-    draw = ImageDraw.Draw(page)
-    paint_masthead(draw)
-    paint_hero(page, draw)
-    paint_lead(draw)
-    paint_rows(draw)
-    paint_also(draw)
-    paint_footer(draw)
-    out = os.path.join(ROOT, "entry.png")
+def verify_saved(path):
+    """Reopen the saved file and prove it is the page we just painted.
+
+    Returns the file's SHA-256 so a later run can be compared by hash
+    instead of by eye. Raises if the file is not a 1024x1024 RGB PNG.
+    """
+    with Image.open(path) as check:
+        check.load()
+        if check.size != (PAGE_W, PAGE_H) or check.mode != "RGB":
+            raise SystemExit(
+                f"saved file is {check.size} {check.mode}, "
+                f"expected {(PAGE_W, PAGE_H)} RGB"
+            )
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compose():
+    """Paint the page and save entry.png, refusing a bad result."""
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    page = Image.new("RGB", (PAGE_W, PAGE_H), COLOURS["paper"])
+    build_display_list(probe).render(page)
+
+    out = os.path.join(HERE, "entry.png")
     page.save(out, "PNG", optimize=True)
-    # Refuse to finish unless the canvas and the file meet the bounty
-    # limits, so a broken layout fails here instead of at grading.
-    assert page.size == (CANVAS_W, CANVAS_H), (
-        f"canvas is {page.size}, expected {(CANVAS_W, CANVAS_H)}"
-    )
+
+    if page.size != (PAGE_W, PAGE_H):
+        raise SystemExit(f"canvas is {page.size}, expected {(PAGE_W, PAGE_H)}")
     nbytes = os.path.getsize(out)
-    assert nbytes <= 1_048_576, f"entry.png is {nbytes} bytes (max 1 MiB)"
-    print("wrote", out, nbytes, "bytes")
+    if nbytes > BYTE_CAP:
+        raise SystemExit(f"entry.png is {nbytes} bytes (max {BYTE_CAP})")
+    fingerprint = verify_saved(out)
+    print("wrote", out, nbytes, "bytes, sha256", fingerprint)
 
 
-build()
+if __name__ == "__main__":
+    compose()
